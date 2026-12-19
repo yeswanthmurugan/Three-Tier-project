@@ -1,53 +1,51 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  labels:
+    env: demo
+    role: api
   name: api
   namespace: project
-  labels:
-    role: api
-    env: demo
 spec:
   replicas: 2
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 25%
   selector:
     matchLabels:
       role: api
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 25%
+    type: RollingUpdate
   template:
     metadata:
       labels:
         role: api
     spec:
-      imagePullSecrets:
-      - name: ecr-registry-secret
       containers:
-      - name: api
-        image: yeswanthm879/three-tier-backend:v1.0.0
+      - env:
+        - name: MONGO_CONN_STR
+          value: mongodb://mongodb-svc:27017/todo?directConnection=true
+        - name: MONGO_USERNAME
+          valueFrom:
+            secretKeyRef:
+              key: username
+              name: mongo-sec
+        - name: MONGO_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: password
+              name: mongo-sec
+        image: yeswanthm879/three-tier-backend:v1.0.1
         imagePullPolicy: Always
-        env:
-          - name: MONGO_CONN_STR
-            value: mongodb://mongodb-svc:27017/todo?directConnection=true
-          - name: MONGO_USERNAME
-            valueFrom:
-              secretKeyRef:
-                name: mongo-sec
-                key: username
-          - name: MONGO_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: mongo-sec
-                key: password
-        ports:
-        - containerPort: 3500
         livenessProbe:
           httpGet:
             path: /healthz
             port: 3500
           initialDelaySeconds: 2
           periodSeconds: 5
+        name: api
+        ports:
+        - containerPort: 3500
         readinessProbe:
           httpGet:
             path: /ready
@@ -55,10 +53,13 @@ spec:
           initialDelaySeconds: 5
           periodSeconds: 5
           successThreshold: 1
+        resources: {}
         startupProbe:
+          failureThreshold: 30
           httpGet:
             path: /started
             port: 3500
-          initialDelaySeconds: 0
           periodSeconds: 10
-          failureThreshold: 30
+      imagePullSecrets:
+      - name: ecr-registry-secret
+status: {}
