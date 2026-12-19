@@ -3,14 +3,11 @@ kind: Ingress
 metadata:
   name: mainlb
   namespace: project
-
 spec:
   ingressClassName: traefik
   rules:
-    - host: narasimha.madhumadeep.world
-      http:
+    - http:
         paths:
-
           - path: /api
             pathType: Prefix
             backend:
