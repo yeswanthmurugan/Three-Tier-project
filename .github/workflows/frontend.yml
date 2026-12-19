@@ -156,7 +156,7 @@ jobs:
             echo "No changes to commit"
           else
             git commit -m "Deploy frontend ${NEW_VERSION}"
-            git push origin deployment
+            git push origin HEAD:main
           fi
 
       # 9. Docker logout
