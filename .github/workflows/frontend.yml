@@ -113,18 +113,18 @@ jobs:
           docker push $IMAGE_NAME:latest
 
       # 7. Checkout deployment branch
-      - name: Checkout Deployment Branch
-        uses: actions/checkout@v4
-        with:
-          ref: deployment
-          path: deployment-repo
+      #- name: Checkout Deployment Branch
+      #  uses: actions/checkout@v4
+      #  with:
+      #    ref: deployment
+      #    path: deployment-repo
 
       # 8. Update Kubernetes manifest
       - name: Update Kubernetes Deployment
         env:
           NEW_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cd deployment-repo
+          #cd deployment-repo
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
