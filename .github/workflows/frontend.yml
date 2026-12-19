@@ -129,22 +129,33 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          kubectl set image \
-            -f Kubernetes-Manifests-file/Frontend/deployment.yaml \
-            git-java="${IMAGE_NAME}:${NEW_VERSION}" \
-            --local -o yaml > Kubernetes-Manifests-file/Frontend/deployment.yaml.tmp
+          DEPLOYMENT_FILE="Kubernetes-Manifests-file/Frontend/deployment.yaml"
 
-          mv Kubernetes-Manifests-file/Frontend/deployment.yaml.tmp Kubernetes-Manifests-file/Frontend/deployment.yaml
+          # Fetch container name automatically
+          CONTAINER_NAME=$(yq -er \
+            '.spec.template.spec.containers | select(length == 1) | .[0].name' \
+            "$DEPLOYMENT_FILE")
+
+          echo "Container Name: $CONTAINER_NAME"
+          echo "New Image: ${IMAGE_NAME}:${NEW_VERSION}"
+
+          # Update Docker image
+          kubectl set image \
+            -f "$DEPLOYMENT_FILE" \
+            "${CONTAINER_NAME}=${IMAGE_NAME}:${NEW_VERSION}" \
+            --local -o yaml > "${DEPLOYMENT_FILE}.tmp"
+
+          mv "${DEPLOYMENT_FILE}.tmp" "$DEPLOYMENT_FILE"
 
           echo "Updated deployment manifest:"
-          cat Kubernetes-Manifests-file/Frontend/deployment.yaml
+          cat "$DEPLOYMENT_FILE"
 
-          git add Kubernetes-Manifests-file/Frontend/deployment.yaml
+          git add "$DEPLOYMENT_FILE"
 
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Deploy git-java ${NEW_VERSION}"
+            git commit -m "Deploy frontend ${NEW_VERSION}"
             git push origin deployment
           fi
 
