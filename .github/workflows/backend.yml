@@ -1,4 +1,4 @@
-name: Frontend Docker Build and Push
+name: backend Docker Build and Push
 
 on:
   push:
@@ -129,7 +129,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          DEPLOYMENT_FILE="Kubernetes-Manifests-file/backend/deployment.yaml"
+          DEPLOYMENT_FILE="Kubernetes-Manifests-file/Backend/deployment.yaml"
 
           # Fetch container name automatically
           CONTAINER_NAME=$(yq -er \
