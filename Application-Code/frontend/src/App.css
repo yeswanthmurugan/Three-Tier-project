@@ -17,19 +17,19 @@
     display: flex;
     justify-content: center;
     align-items: center;
-    padding: 20px;
+    padding: 30px;
 }
 
 .todo-container {
     width: 100%;
     max-width: 600px;
-    padding: 20px;
+    padding: 30px;
 }
 
 .task-form {
     display: flex;
     gap: 10px;
-    margin-bottom: 20px;
+    margin-bottom: 30px;
 }
 
 .task-input {
