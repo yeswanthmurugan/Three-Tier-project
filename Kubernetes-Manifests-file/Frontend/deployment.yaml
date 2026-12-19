@@ -1,34 +1,36 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: frontend
-  namespace: narasimha
   labels:
-    role: frontend
     env: demo
-spec: 
+    role: frontend
+  name: frontend
+  namespace: project
+spec:
   replicas: 1
+  selector:
+    matchLabels:
+      role: frontend
   strategy:
-    type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 25%
-  selector:
-    matchLabels: 
-      role: frontend
+    type: RollingUpdate
   template:
     metadata:
       labels:
         role: frontend
-    spec: 
-      imagePullSecrets:
-      - name: ecr-registry-secret
+    spec:
       containers:
-      - name: frontend
-        image: 590184124026.dkr.ecr.us-east-1.amazonaws.com/frontend:1
+      - env:
+        - name: REACT_APP_BACKEND_URL
+          value: http://192.168.0.253:30084/api/tasks
+        image: yeswanthm879/three-tier-frontend:v1.0.1
         imagePullPolicy: Always
-        env:
-          - name: REACT_APP_BACKEND_URL
-            value: "http://narasimha.madhumadeep.world/api/tasks"
+        name: frontend
         ports:
         - containerPort: 3000
+        resources: {}
+      imagePullSecrets:
+      - name: dockerhub-secret
+status: {}
