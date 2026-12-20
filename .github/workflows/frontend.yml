@@ -6,160 +6,209 @@ on:
     paths:
       - 'Application-Code/[fF]rontend/**'
       - '.github/workflows/frontend.yml'
+      - 'Kubernetes-Manifests-file/Frontend/**'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Push image and update main after checks pass
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: docker-frontend
   cancel-in-progress: false
 
 env:
-  COMPONENT: frontend
+  SONAR_PROJECT_KEY: 'Test'  # Match the exact key in SonarQube
   IMAGE_NAME: yeswanthm879/three-tier-frontend
+  MANIFEST_DIR: Kubernetes-Manifests-file/Frontend
+  TRIVY: aquasec/trivy:0.77.0
 
 jobs:
-  build-and-push:
+  checks:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
+    outputs:
+      app: ${{ steps.paths.outputs.app }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      # 1. Checkout source code
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - name: Locate frontend and validate paths
+        id: paths
+        run: |
+          set -euo pipefail
+          dirs=(Application-Code/[fF]rontend)
+          if [[ ${#dirs[@]} != 1 || ! -d "${dirs[0]}" ]]; then
+            echo "::error::Expected exactly one frontend or Frontend directory"
+            exit 1
+          fi
+          app="${dirs[0]}"
+          for file in "$app/Dockerfile" "$app/package.json" "$app/package-lock.json" "$MANIFEST_DIR/deployment.yaml"; do
+            [[ -s "$file" ]] || { echo "::error::Missing $file"; exit 1; }
+          done
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "APP=$app" >> "$GITHUB_ENV"
 
-      # 2. Check latest image version
-      - name: Check Latest Image Version
+      # Continue independent checks for visibility. Any failed step fails this job.
+      - name: 1. SAST - Semgrep
+        run: |
+          docker run --rm -v "$PWD/$APP:/src:ro" -w /src semgrep/semgrep:1.188.0 \
+            semgrep scan --config p/ci --error --strict --no-git-ignore .
+
+      - name: 2. SCA - Trivy npm dependencies
+        if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD/$APP:/app:ro" "$TRIVY" fs \
+            --scanners vuln --include-dev-deps --severity HIGH,CRITICAL --exit-code 1 --timeout 10m /app
+
+      - name: 3. Dockerfile - Trivy configuration scan
+        if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD/$APP/Dockerfile:/scan/Dockerfile:ro" "$TRIVY" config \
+            --severity HIGH,CRITICAL --exit-code 1 /scan
+
+      - name: 4. IaC - Trivy frontend Kubernetes manifests
+        if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD/$MANIFEST_DIR:/iac:ro" "$TRIVY" config \
+            --severity HIGH,CRITICAL --exit-code 1 /iac
+
+  sonar:
+    needs: checks
+    runs-on: [self-hosted, linux, sonar-lab]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check local SonarQube readiness
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          set -euo pipefail
+          : "${SONAR_HOST_URL:?Missing SONAR_HOST_URL secret}"
+          curl -fsS --max-time 15 "$SONAR_HOST_URL/api/system/status" | jq -e '.status == "UP"'
+      - name: 5. Code quality - SonarQube Server quality gate
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          projectBaseDir: ${{ needs.checks.outputs.app }}
+          args: >
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+            -Dsonar.projectName=Test
+            -Dsonar.sources=.
+            -Dsonar.exclusions=node_modules/**,build/**,dist/**,coverage/**
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+
+
+  build:
+    needs: [checks, sonar]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build frontend image
+        env:
+          APP: ${{ needs.checks.outputs.app }}
+        run: docker build -t "frontend-ci:$GITHUB_SHA" "$APP"
+
+      - name: 6. Container image - Trivy
+        run: |
+          set -euo pipefail
+          docker save -o "$RUNNER_TEMP/frontend.tar" "frontend-ci:$GITHUB_SHA"
+          docker run --rm -v "$RUNNER_TEMP/frontend.tar:/image.tar:ro" "$TRIVY" image \
+            --input /image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 15m
+
+      - name: Calculate next Docker Hub version
         id: version
+        if: github.event_name == 'push' || inputs.publish
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
         run: |
-          TOKEN=$(curl -fsS \
-            -u "$DOCKER_USERNAME:$DOCKER_TOKEN" \
-            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMAGE_NAME}:pull" \
-            | jq -er '.token')
-
+          set -euo pipefail
+          : "${DOCKER_USERNAME:?Missing DOCKER_USERNAME}" "${DOCKER_TOKEN:?Missing DOCKER_TOKEN}"
+          TOKEN=$(curl -fsS -u "$DOCKER_USERNAME:$DOCKER_TOKEN" \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMAGE_NAME}:pull" | jq -er '.token')
           echo "::add-mask::$TOKEN"
-
-          HTTP_CODE=$(curl -sS \
-            -H "Authorization: Bearer $TOKEN" \
-            -o response.json \
-            -w "%{http_code}" \
-            "https://registry-1.docker.io/v2/${IMAGE_NAME}/tags/list")
-
-          echo "Registry HTTP status: $HTTP_CODE"
-
-          if [ "$HTTP_CODE" = "404" ] && \
-             jq -e 'any(.errors[]?; .code == "NAME_UNKNOWN")' \
-             response.json > /dev/null; then
-
-            NEW_VERSION="v1.0.0"
-
-          elif [ "$HTTP_CODE" = "200" ]; then
-
-            TAGS=$(jq -r '.tags[]?' response.json)
-
-            LATEST=$(echo "$TAGS" \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -V \
-              | tail -n 1 || true)
-
-            if [ -z "$LATEST" ]; then
-              NEW_VERSION="v1.0.0"
-            else
-              VERSION=${LATEST#v}
-              IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-              NEW_VERSION="v${MAJOR}.${MINOR}.$((PATCH + 1))"
-            fi
-
-          else
-            echo "Registry API failed with HTTP $HTTP_CODE"
-            cat response.json
+          HTTP_CODE=$(curl -sS -H "Authorization: Bearer $TOKEN" -o response.json -D headers.txt \
+            -w "%{http_code}" "https://registry-1.docker.io/v2/${IMAGE_NAME}/tags/list")
+          if grep -qi '^link:.*rel="next"' headers.txt; then
+            echo "::error::Registry returned multiple pages. Refusing to reuse an existing tag."
             exit 1
           fi
-
-          echo "New Version: $NEW_VERSION"
+          NEW_VERSION=v1.0.0
+          if [[ "$HTTP_CODE" == 200 ]]; then
+            TAGS=$(jq -r '.tags[]?' response.json)
+            LATEST=$(printf '%s\n' "$TAGS" | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -1)
+            if [[ -n "$LATEST" ]]; then
+              IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+              NEW_VERSION="v${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
+            fi
+          elif [[ "$HTTP_CODE" != 404 ]] || ! jq -e 'any(.errors[]?; .code == "NAME_UNKNOWN")' response.json >/dev/null; then
+            echo "::error::Registry query failed with HTTP $HTTP_CODE"
+            exit 1
+          fi
           echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "New version $NEW_VERSION"
 
-      # 3. Docker login
-      - name: Docker Hub Login
+      - name: Docker Hub login
+        if: github.event_name == 'push' || inputs.publish
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
+          logout: true
 
-      # 4. Build Docker image
-      - name: Build Docker Image
-        run: |
-          docker build -t git-project ./Application-Code/frontend
-
-      # 5. Tag Docker image
-      - name: Tag Docker Image
-        run: |
-          docker tag git-project \
-            $IMAGE_NAME:${{ steps.version.outputs.version }}
-
-          docker tag git-project $IMAGE_NAME:latest
-
-      # 6. Push Docker image
-      - name: Push Docker Image
-        run: |
-          docker push \
-            $IMAGE_NAME:${{ steps.version.outputs.version }}
-
-          docker push $IMAGE_NAME:latest
-
-      # 7. Checkout deployment branch
-      #- name: Checkout Deployment Branch
-      #  uses: actions/checkout@v4
-      #  with:
-      #    ref: deployment
-      #    path: deployment-repo
-
-      # 8. Update Kubernetes manifest
-      - name: Update Kubernetes Deployment
+      - name: Publish the scanned image
+        if: github.event_name == 'push' || inputs.publish
         env:
-          NEW_VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          #cd deployment-repo
+          set -euo pipefail
+          for tag in "$VERSION" latest; do
+            docker tag "frontend-ci:$GITHUB_SHA" "$IMAGE_NAME:$tag"
+            docker push "$IMAGE_NAME:$tag"
+          done
 
+  update-manifest:
+    needs: [checks, build]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the frontend image on main for Argo CD
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          : "${VERSION:?Missing published version}"
+          FILE="$MANIFEST_DIR/deployment.yaml"
+          yq -e '.kind == "Deployment" and (.spec.template.spec.containers | length == 1)' "$FILE" >/dev/null
+          export NEW_IMAGE="$IMAGE_NAME:$VERSION"
+          yq -i '.spec.template.spec.containers[0].image = strenv(NEW_IMAGE)' "$FILE"
+          yq -e '.spec.template.spec.containers[0].image == strenv(NEW_IMAGE)' "$FILE" >/dev/null
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          DEPLOYMENT_FILE="Kubernetes-Manifests-file/Frontend/deployment.yaml"
-
-          # Fetch container name automatically
-          CONTAINER_NAME=$(yq -er \
-            '.spec.template.spec.containers | select(length == 1) | .[0].name' \
-            "$DEPLOYMENT_FILE")
-
-          echo "Container Name: $CONTAINER_NAME"
-          echo "New Image: ${IMAGE_NAME}:${NEW_VERSION}"
-
-          # Update Docker image
-          kubectl set image \
-            -f "$DEPLOYMENT_FILE" \
-            "${CONTAINER_NAME}=${IMAGE_NAME}:${NEW_VERSION}" \
-            --local -o yaml > "${DEPLOYMENT_FILE}.tmp"
-
-          mv "${DEPLOYMENT_FILE}.tmp" "$DEPLOYMENT_FILE"
-
-          echo "Updated deployment manifest:"
-          cat "$DEPLOYMENT_FILE"
-
-          git add "$DEPLOYMENT_FILE"
-
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Deploy frontend ${NEW_VERSION}"
-            git push origin HEAD:main
-          fi
-
-      # 9. Docker logout
-      - name: Docker Logout
-        if: always()
-        run: docker logout
+          git add -- "$FILE"
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Deploy frontend $VERSION"
+          git push origin HEAD:main
