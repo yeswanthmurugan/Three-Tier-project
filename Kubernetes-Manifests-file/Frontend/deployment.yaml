@@ -22,15 +22,15 @@ spec:
         role: frontend
     spec:
       containers:
-      - env:
-        - name: REACT_APP_BACKEND_URL
-          value: http://192.168.0.253:30084/api/tasks
-        image: yeswanthm879/three-tier-frontend:v1.0.4
-        imagePullPolicy: Always
-        name: frontend
-        ports:
-        - containerPort: 3000
-        resources: {}
+        - env:
+            - name: REACT_APP_BACKEND_URL
+              value: http://192.168.0.253:30084/api/tasks
+          image: docker.io/yeswanthm879/three-tier-frontend:v1.0.5@sha256:7cab5af4ec6c2ff54c735ff4dad08a0aff65d1e67714cebe5624ce60c6351d5c
+          imagePullPolicy: Always
+          name: frontend
+          ports:
+            - containerPort: 3000
+          resources: {}
       imagePullSecrets:
-      - name: dockerhub-secret
+        - name: dockerhub-secret
 status: {}
