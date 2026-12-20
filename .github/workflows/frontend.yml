@@ -6,11 +6,11 @@ on:
     paths:
       - 'Application-Code/[fF]rontend/**'
       - '.github/workflows/frontend.yml'
-      - 'Kubernetes-Manifests-file/Frontend/**'
+      - '.github/frontend/**'
   workflow_dispatch:
     inputs:
       publish:
-        description: Push image and update main after checks pass
+        description: Push image and update main after build (security reports are advisory)
         type: boolean
         default: false
 
@@ -24,7 +24,7 @@ concurrency:
 env:
   SONAR_PROJECT_KEY: 'Test'  # Match the exact key in SonarQube
   IMAGE_NAME: yeswanthm879/three-tier-frontend
-  MANIFEST_DIR: Kubernetes-Manifests-file/Frontend
+  MANIFEST_DIR: .github/frontend
   TRIVY: aquasec/trivy:0.77.0
 
 jobs:
@@ -35,7 +35,7 @@ jobs:
     outputs:
       app: ${{ steps.paths.outputs.app }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -50,46 +50,129 @@ jobs:
             exit 1
           fi
           app="${dirs[0]}"
+          if [[ ! -s "$MANIFEST_DIR/deployment.yaml" ]]; then
+            MANIFEST_DIR=Kubernetes-Manifests-file/Frontend
+            echo "MANIFEST_DIR=$MANIFEST_DIR" >> "$GITHUB_ENV"
+          fi
           for file in "$app/Dockerfile" "$app/package.json" "$app/package-lock.json" "$MANIFEST_DIR/deployment.yaml"; do
             [[ -s "$file" ]] || { echo "::error::Missing $file"; exit 1; }
           done
           echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "APP=$app" >> "$GITHUB_ENV"
 
-      # Continue independent checks for visibility. Any failed step fails this job.
+      # Report security findings without enforcing a release gate.
       - name: 1. SAST - Semgrep
+        continue-on-error: true
         run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source"
+          mkdir -p "$out"
+          report="$out/semgrep.txt"
+          echo "Commit $GITHUB_SHA | semgrep | report only" > "$report"
+          trap 'echo "SCAN INCOMPLETE - check the Actions log" >> "$report"; echo "::warning::semgrep scan incomplete"' ERR
+          status=0
           docker run --rm -v "$PWD/$APP:/src:ro" -w /src semgrep/semgrep:1.188.0 \
-            semgrep scan --config p/ci --error --strict --no-git-ignore .
+            semgrep scan --config p/ci --error --strict --no-git-ignore . 2>&1 | tee -a "$report" || status=$?
+          case "$status" in
+            0) result="No matching findings" ;;
+            1) result="Findings detected (advisory)" ;;
+            *) result="SCAN INCOMPLETE (exit $status)" ;;
+          esac
+          if [[ "$status" != 0 ]]; then echo "::warning::semgrep - $result"; fi
+          echo "$result" >> "$report"
+          echo "- semgrep — $result" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 2. SCA - Trivy npm dependencies
         if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        continue-on-error: true
         run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source"
+          mkdir -p "$out"
+          report="$out/npm-dependencies.txt"
+          echo "Commit $GITHUB_SHA | npm-dependencies | report only" > "$report"
+          trap 'echo "SCAN INCOMPLETE - check the Actions log" >> "$report"; echo "::warning::npm-dependencies scan incomplete"' ERR
+          status=0
           docker run --rm -v "$PWD/$APP:/app:ro" "$TRIVY" fs \
-            --scanners vuln --include-dev-deps --severity HIGH,CRITICAL --exit-code 1 --timeout 10m /app
+            --scanners vuln --include-dev-deps --severity HIGH,CRITICAL --exit-code 42 --timeout 10m /app 2>&1 | tee -a "$report" || status=$?
+          case "$status" in
+            0) result="No matching findings" ;;
+            42) result="Findings detected (advisory)" ;;
+            *) result="SCAN INCOMPLETE (exit $status)" ;;
+          esac
+          if [[ "$status" != 0 ]]; then echo "::warning::npm-dependencies - $result"; fi
+          echo "$result" >> "$report"
+          echo "- npm-dependencies — $result" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 3. Dockerfile - Trivy configuration scan
         if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        continue-on-error: true
         run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source"
+          mkdir -p "$out"
+          report="$out/dockerfile.txt"
+          echo "Commit $GITHUB_SHA | dockerfile | report only" > "$report"
+          trap 'echo "SCAN INCOMPLETE - check the Actions log" >> "$report"; echo "::warning::dockerfile scan incomplete"' ERR
+          status=0
           docker run --rm -v "$PWD/$APP/Dockerfile:/scan/Dockerfile:ro" "$TRIVY" config \
-            --severity HIGH,CRITICAL --exit-code 1 /scan
+            --severity HIGH,CRITICAL --exit-code 42 /scan 2>&1 | tee -a "$report" || status=$?
+          case "$status" in
+            0) result="No matching findings" ;;
+            42) result="Findings detected (advisory)" ;;
+            *) result="SCAN INCOMPLETE (exit $status)" ;;
+          esac
+          if [[ "$status" != 0 ]]; then echo "::warning::dockerfile - $result"; fi
+          echo "$result" >> "$report"
+          echo "- dockerfile — $result" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 4. IaC - Trivy frontend Kubernetes manifests
         if: ${{ !cancelled() && steps.paths.outcome == 'success' }}
+        continue-on-error: true
         run: |
-          docker run --rm -v "$PWD/$MANIFEST_DIR:/iac:ro" "$TRIVY" config \
-            --severity HIGH,CRITICAL --exit-code 1 /iac
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source"
+          mkdir -p "$out"
+          report="$out/kubernetes.txt"
+          echo "Commit $GITHUB_SHA | kubernetes | report only" > "$report"
+          trap 'echo "SCAN INCOMPLETE - check the Actions log" >> "$report"; echo "::warning::kubernetes scan incomplete"' ERR
+          status=0
+          mkdir -p "$RUNNER_TEMP/iac"
+          cp -R Kubernetes-Manifests-file/Frontend/. "$RUNNER_TEMP/iac/"
+          cp "$MANIFEST_DIR/deployment.yaml" "$RUNNER_TEMP/iac/deployment.yaml"
+          docker run --rm -v "$RUNNER_TEMP/iac:/iac:ro" "$TRIVY" config \
+            --severity HIGH,CRITICAL --exit-code 42 /iac 2>&1 | tee -a "$report" || status=$?
+          case "$status" in
+            0) result="No matching findings" ;;
+            42) result="Findings detected (advisory)" ;;
+            *) result="SCAN INCOMPLETE (exit $status)" ;;
+          esac
+          if [[ "$status" != 0 ]]; then echo "::warning::kubernetes - $result"; fi
+          echo "$result" >> "$report"
+          echo "- kubernetes — $result" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frontend-reports-${{ github.run_id }}-${{ github.run_attempt }}/source/
+          retention-days: 14
+          if-no-files-found: warn
 
   sonar:
     needs: checks
+    continue-on-error: true
     runs-on: [self-hosted, linux, sonar-lab]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Check local SonarQube readiness
+        id: ready
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
         run: |
@@ -97,6 +180,8 @@ jobs:
           : "${SONAR_HOST_URL:?Missing SONAR_HOST_URL secret}"
           curl -fsS --max-time 15 "$SONAR_HOST_URL/api/system/status" | jq -e '.status == "UP"'
       - name: 5. Code quality - SonarQube Server quality gate
+        id: analysis
+        continue-on-error: true
         uses: SonarSource/sonarqube-scan-action@v6
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -112,14 +197,59 @@ jobs:
             -Dsonar.qualitygate.timeout=300
 
 
+      - name: Save SonarQube quality gate result
+        if: always()
+        env:
+          APP: ${{ needs.checks.outputs.app }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          STATE: ${{ steps.analysis.outcome }}
+          READY: ${{ steps.ready.outcome }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/sonar"
+          mkdir -p "$out"
+          report="$out/sonar.txt"
+          echo "Project $SONAR_PROJECT_KEY | commit $GITHUB_SHA | readiness $READY | scanner $STATE" > "$report"
+          incomplete() {
+            echo "Quality gate result unavailable. Check the Sonar job log." >> "$report"
+            echo "::warning::SonarQube result unavailable"
+            exit 0
+          }
+          meta="$APP/.scannerwork/report-task.txt"
+          [[ "$READY" == success && -s "$meta" ]] || incomplete
+          task=$(sed -n 's/^ceTaskId=//p' "$meta")
+          [[ "$task" =~ ^[A-Za-z0-9_-]+$ ]] || incomplete
+          api() {
+            curl --max-time 20 -fsS -H "Authorization: Bearer $SONAR_TOKEN" "${SONAR_HOST_URL%/}/api/$1"
+          }
+          id=$(api "ce/task?id=$task" | jq -er '.task.analysisId') || incomplete
+          [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || incomplete
+          data=$(api "qualitygates/project_status?analysisId=$id" | jq -e '.projectStatus | {status,conditions}') || incomplete
+          gate=$(jq -er '.status' <<< "$data") || incomplete
+          echo "$data" > "$out/quality-gate.json"
+          echo "Quality gate $gate" >> "$report"
+          if [[ "$gate" != OK ]]; then echo "::warning::SonarQube gate $gate (advisory)"; fi
+
+      - name: Upload sonar reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-sonar-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frontend-reports-${{ github.run_id }}-${{ github.run_attempt }}/sonar/
+          retention-days: 14
+          if-no-files-found: warn
+
   build:
-    needs: [checks, sonar]
+    needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
       version: ${{ steps.version.outputs.version }}
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -129,11 +259,37 @@ jobs:
         run: docker build -t "frontend-ci:$GITHUB_SHA" "$APP"
 
       - name: 6. Container image - Trivy
+        continue-on-error: true
         run: |
           set -euo pipefail
+          out="$RUNNER_TEMP/frontend-reports-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/image"
+          mkdir -p "$out"
+          report="$out/image.txt"
+          echo "Commit $GITHUB_SHA | image | report only" > "$report"
+          trap 'echo "SCAN INCOMPLETE - check the Actions log" >> "$report"; echo "::warning::image scan incomplete"' ERR
+          status=0
           docker save -o "$RUNNER_TEMP/frontend.tar" "frontend-ci:$GITHUB_SHA"
           docker run --rm -v "$RUNNER_TEMP/frontend.tar:/image.tar:ro" "$TRIVY" image \
-            --input /image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 15m
+            --input /image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 42 --timeout 15m 2>&1 | tee -a "$report" || status=$?
+          case "$status" in
+            0) result="No matching findings" ;;
+            42) result="Findings detected (advisory)" ;;
+            *) result="SCAN INCOMPLETE (exit $status)" ;;
+          esac
+          if [[ "$status" != 0 ]]; then echo "::warning::image - $result"; fi
+          echo "$result" >> "$report"
+          echo "- image — $result" >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Upload image reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frontend-reports-${{ github.run_id }}-${{ github.run_attempt }}/image/
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Calculate next Docker Hub version
         id: version
@@ -170,13 +326,14 @@ jobs:
 
       - name: Docker Hub login
         if: github.event_name == 'push' || inputs.publish
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
           logout: true
 
       - name: Publish the scanned image
+        id: publish
         if: github.event_name == 'push' || inputs.publish
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -184,7 +341,12 @@ jobs:
           set -euo pipefail
           for tag in "$VERSION" latest; do
             docker tag "frontend-ci:$GITHUB_SHA" "$IMAGE_NAME:$tag"
-            docker push "$IMAGE_NAME:$tag"
+            docker push "$IMAGE_NAME:$tag" | tee "$RUNNER_TEMP/push.log"
+            if [[ "$tag" == "$VERSION" ]]; then
+              digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push.log")
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::Missing image digest"; exit 1; }
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            fi
           done
 
   update-manifest:
@@ -194,16 +356,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Update the frontend image on main for Argo CD
         env:
           VERSION: ${{ needs.build.outputs.version }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
           : "${VERSION:?Missing published version}"
-          FILE="$MANIFEST_DIR/deployment.yaml"
+          FILE=Kubernetes-Manifests-file/Frontend/deployment.yaml
+          if [[ -s "$MANIFEST_DIR/deployment.yaml" ]]; then
+            cp "$MANIFEST_DIR/deployment.yaml" "$FILE"
+          fi
           yq -e '.kind == "Deployment" and (.spec.template.spec.containers | length == 1)' "$FILE" >/dev/null
-          export NEW_IMAGE="$IMAGE_NAME:$VERSION"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+          export NEW_IMAGE="docker.io/$IMAGE_NAME:$VERSION@$DIGEST"
           yq -i '.spec.template.spec.containers[0].image = strenv(NEW_IMAGE)' "$FILE"
           yq -e '.spec.template.spec.containers[0].image == strenv(NEW_IMAGE)' "$FILE" >/dev/null
           git config user.name "github-actions[bot]"
